@@ -1,7 +1,11 @@
+import json
 import os
+import secrets
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 
@@ -31,6 +35,23 @@ def _run(args: list[str], timeout: float = 2.0) -> str:
         return result.stdout.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return ""
+
+
+def _query(args: list[str], timeout: float = 2.0) -> str | None:
+    """Run a command and return its exact output, or None if it failed.
+
+    Unlike _run, this tells a failed call from one that returned an empty
+    string, for values that get written back afterwards.
+    """
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.removesuffix("\n")
 
 
 def list_konsole_services() -> list[str]:
@@ -198,85 +219,124 @@ def _run_kwin_script(js: str, name: str) -> None:
         os.unlink(script_path)
 
 
-def raise_window(pid: int, candidates: list[str]) -> None:
-    """Raise a Konsole window on Wayland via KWin scripting.
+def raise_window(pid: int, title: str) -> None:
+    """Raise the window of Konsole process `pid` that is titled `title`.
 
-    `candidates` is ordered most-specific-first. Each candidate is tried
-    as a caption substring across all of the given pid's windows before
-    moving on to the next, so a more specific caption always wins over a
-    less specific one regardless of window order. Only falls back to
-    "first window of pid" when that pid has exactly one window, to avoid
-    raising the wrong window when a Konsole process owns several.
+    All windows of a Konsole process share one pid, and Wayland gives a
+    script no window id to go by, so the caption is the only thing that
+    tells them apart. Qt builds it as "<title> — <application name>". The
+    title has to match in full: a substring test would also accept the
+    caption "puppet : bash (remote) — Konsole" for the title "puppet : bash".
+
+    Falls back to the pid's only window when nothing matches, and raises
+    nothing when the pid owns several: better than raising the wrong one.
     """
-    escaped = [c.replace("\\", "\\\\").replace('"', '\\"') for c in candidates if c]
-    js_arr = "[" + ",".join(f'"{s}"' for s in escaped) + "]"
     _run_kwin_script(f"""\
-var candidates = {js_arr};
-var windows = workspace.windowList();
-var pidMatches = [];
-for (var i = 0; i < windows.length; i++) {{
-    if (windows[i].pid === {pid}) pidMatches.push(windows[i]);
+var title = {json.dumps(title)};
+var sep = " \\u2014 ";
+function titled(w) {{
+    var c = w.caption;
+    if (c === title) return true;
+    // The title, then exactly one more " — " part: the application name.
+    return c.indexOf(title + sep) === 0
+        && c.indexOf(sep, title.length + sep.length) === -1;
 }}
-// Match by candidate specificity, not window order: try the most specific
-// candidate against every window before falling back to a less specific one.
-// (Otherwise a generic candidate like "claude" matches whichever Konsole
-// window happens to come first in workspace order — the wrong one.)
-var target = null;
-for (var j = 0; j < candidates.length && target === null; j++) {{
-    for (var i = 0; i < pidMatches.length; i++) {{
-        if (pidMatches[i].caption.indexOf(candidates[j]) !== -1) {{
-            target = pidMatches[i];
-            break;
-        }}
-    }}
-}}
-if (target === null && pidMatches.length === 1) target = pidMatches[0];
+var mine = workspace.windowList().filter(function (w) {{ return w.pid === {pid}; }});
+var hits = mine.filter(titled);
+var target = hits.length > 0 ? hits[0] : (mine.length === 1 ? mine[0] : null);
 if (target) workspace.activeWindow = target;
 """, "FocusKonsole")
 
 
+def _shown_title(service: str, window_path: str) -> tuple[int | None, str]:
+    """Return the session a window is titled after, and that title.
+
+    Konsole titles a window after the session that last had keyboard focus
+    in it, and currentSession() reports that same session. Neither follows
+    setCurrentSession() until the window gets focus, so on an unfocused
+    window the two stay in step with the caption KWin has.
+    """
+    try:
+        session_id = int(_run([
+            "qdbus6", service, window_path,
+            "org.kde.konsole.Window.currentSession",
+        ]))
+    except ValueError:
+        return None, ""
+    # title(1) is the displayed title, the one that ends up in the caption.
+    # Konsole only uses title(0) (the NameRole, often a constant such as
+    # "claude" shared by many tabs) when there is no displayed title.
+    title = get_session_title(service, session_id) or _run([
+        "qdbus6", service, f"/Sessions/{session_id}",
+        "org.kde.konsole.Session.title", "0",
+    ])
+    return session_id, title
+
+
+@contextmanager
+def _unique_title(service: str, session_id: int) -> Iterator[str | None]:
+    """Give a session a title no other window has, for the length of the block.
+
+    When two windows of one process show the same title, their captions are
+    identical and nothing in KWin tells them apart. Renaming the session one
+    of them is titled after changes that window's caption at once, even
+    while it is unfocused, which makes it the only match.
+
+    Yields the temporary title, or None (having changed nothing) when the
+    session's title and formats could not be read back first.
+    """
+    path = f"/Sessions/{session_id}"
+    title = _query(["qdbus6", service, path, "org.kde.konsole.Session.title", "1"])
+    formats = [
+        _query(["qdbus6", service, path, "org.kde.konsole.Session.tabTitleFormat", str(context)])
+        for context in (0, 1)
+    ]
+    if title is None or None in formats:
+        yield None
+        return
+
+    marked = f"{title} <konsole-tray {secrets.token_hex(4)}>".strip()
+    _run(["qdbus6", service, path, "org.kde.konsole.Session.setTitle", "1", marked])
+    try:
+        yield marked
+    finally:
+        # setTitle(1, ...) also replaces both tab title formats (local and
+        # remote) with the literal title, which would freeze the tab's name.
+        # So the title goes back first and the formats after it.
+        _run(["qdbus6", service, path, "org.kde.konsole.Session.setTitle", "1", title])
+        for context, fmt in enumerate(formats):
+            _run([
+                "qdbus6", service, path,
+                "org.kde.konsole.Session.setTabTitleFormat", str(context), fmt,
+            ])
+
 
 def activate_tab(tab: KonsoleTab) -> None:
-    """Raise the Konsole window and then switch to the target tab.
+    """Raise the Konsole window that holds the tab, then switch to the tab.
 
-    Order matters: KWin updates its cached caption lazily (only on
-    window activation), so we raise first — matching on the title
-    of whichever session is currently active in the target window —
-    and switch tabs afterwards.
+    The window is found by the title it shows right now, which is the title
+    of whichever session it is currently titled after, not the target's.
+    If another window of the same process shows that same title, the
+    session is renamed for a moment so that the caption identifies the
+    window.
     """
     try:
         pid = int(tab.service.removeprefix("org.kde.konsole-"))
     except ValueError:
         return
 
-    current_sid_str = _run([
-        "qdbus6", tab.service, tab.window_path,
-        "org.kde.konsole.Window.currentSession",
-    ])
-    try:
-        current_sid = int(current_sid_str)
-    except ValueError:
-        current_sid = tab.session_id
+    windows = list_windows(tab.service)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        shown = dict(zip(
+            windows,
+            pool.map(lambda path: _shown_title(tab.service, path), windows),
+        ))
+    current_sid, title = shown.get(tab.window_path, (None, ""))
+    elsewhere = [t for path, (_, t) in shown.items() if path != tab.window_path]
 
-    # title(1) is the displayed title — the string KWin uses as the window
-    # caption, so it's the reliable disambiguator. title(0) (the NameRole) is
-    # often a generic constant shared across many windows (e.g. every Claude
-    # tab reports "claude"), which would match the wrong window; only fall back
-    # to it when there is no displayed title at all.
-    candidates: list[str] = []
-    displayed = _run([
-        "qdbus6", tab.service, f"/Sessions/{current_sid}",
-        "org.kde.konsole.Session.title", "1",
-    ])
-    if displayed:
-        candidates.append(displayed)
+    if current_sid is not None and (not title or title in elsewhere):
+        with _unique_title(tab.service, current_sid) as marked:
+            raise_window(pid, marked or title)
     else:
-        name = _run([
-            "qdbus6", tab.service, f"/Sessions/{current_sid}",
-            "org.kde.konsole.Session.title", "0",
-        ])
-        if name:
-            candidates.append(name)
-
-    raise_window(pid, candidates)
+        raise_window(pid, title)
     set_current_session(tab.service, tab.window_path, tab.session_id)

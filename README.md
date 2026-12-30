@@ -8,8 +8,10 @@ containing Konsole window and switches to that tab.
 
 ## Compatibility
 
-Only works on KDE Plasma with KWin. Only tested on Wayland (Plasma 6). It
-may work on X11 / Plasma 5 but nothing has been checked there.
+Only works on KDE Plasma with KWin. Used daily on Wayland (Plasma 6). On
+X11 (Plasma 6, `kwin_x11`) listing, searching and raising tabs were
+checked in a headless test session, the tray icon was not. Nothing has
+been checked on Plasma 5.
 
 ## Install
 
@@ -83,31 +85,53 @@ libraries, it just shells out to `qdbus6`.
 
 ### Activating a tab
 
-Two D-Bus calls, one KWin script:
+A handful of D-Bus calls, one KWin script:
 
-1. `Window.currentSession()` on the target window to learn which session
-   is *currently* on top there.
-2. Fetch that session's `title(1)` and `title(0)` — these are what KWin
-   has cached as the window caption right now.
-3. Run a KWin script via `org.kde.KWin /Scripting` that walks
-   `workspace.windowList()`, filters by `window.pid`, matches the
-   caption against the candidates, and sets `workspace.activeWindow`.
-   The script has a fallback: if no caption matches and the pid owns
-   exactly one window, raise that one — otherwise do nothing (better
-   than picking the wrong window).
-4. Once the window is active, call `Window.setCurrentSession(targetId)`
+1. `Window.currentSession()` on every window of the target's Konsole
+   process, and that session's `title(1)` — the title each window shows
+   right now. (`title(0)` is only used when `title(1)` is empty.)
+2. Run a KWin script via `org.kde.KWin /Scripting` that walks
+   `workspace.windowList()`, filters by `window.pid`, and sets
+   `workspace.activeWindow` to the window whose caption is exactly
+   `<title> — Konsole` for the target window's title. The script has a
+   fallback: if no caption matches and the pid owns exactly one window,
+   raise that one — otherwise do nothing (better than picking the wrong
+   window).
+3. Once the window is active, call `Window.setCurrentSession(targetId)`
    to switch to the desired tab.
 
 The KWin script itself is written to a temp file, loaded via
 `Scripting.loadScript`, run, stopped, and unloaded — that's the only
 interface KWin gives scripts from outside.
 
-### Why raise first, then switch
+### Why the caption, and why the current tab's title
 
-Konsole updates its internal tab state the moment `setCurrentSession`
-arrives, but it only pushes the new window caption to KWin when the
-window is actually activated. If the tool switched tabs first and then
-tried to match the window by the new tab's title, KWin's cached caption
-would still reflect the previously active tab, and the right window
-couldn't be found. Raising first — matching on whatever caption KWin
-actually has — sidesteps that race entirely.
+All windows of a Konsole process share one pid, and on Wayland neither
+Konsole's D-Bus interface nor KWin's scripting API exposes an id that
+links a `/Windows/N` object to a KWin window. The caption is the only
+thing both sides know.
+
+Konsole titles a window after the session that last had keyboard focus
+in it, and `currentSession()` reports that same session. Neither follows
+`setCurrentSession` until the window gets focus. So the window is found
+by the title of whatever it shows *now*, not by the target tab's title,
+and the tab switch comes last.
+
+### When two windows show the same title
+
+If another window of the same process shows the same title (two windows
+both on a `puppet : bash` tab), their captions are identical. Step 1
+detects that, and the session the target window is titled after is then
+renamed for the duration of step 2: `Session.setTitle(1, "<title>
+<konsole-tray 1a2b3c4d>")`. Konsole pushes the new caption to KWin at
+once, even for an unfocused window, so the script has exactly one match.
+
+`setTitle(1, …)` also overwrites the session's local and remote tab
+title formats with the literal title, so afterwards the title is put
+back first and both formats (read beforehand with `tabTitleFormat`)
+after it. You may see the suffix flash in the tab for a fraction of a
+second. If konsole-tray is killed in that window the tab keeps the
+suffixed name; rename the tab to get its format back.
+
+To never need this, put `%#` (the session number) in the tab title
+format: every title is then unique.

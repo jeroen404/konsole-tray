@@ -1,3 +1,16 @@
+konsole-tray (0.1.5-1) unstable; urgency=medium
+
+  * Fix raising the wrong Konsole window when two windows of the same
+    process show a tab with the same title, or when one window's title is
+    contained in another's. Captions are now matched in full, and on a tie
+    the session the target window is titled after is renamed for a moment
+    so that its caption is unique; its title and tab title formats are put
+    back afterwards.
+  * README: describe how the window is found. Listing, searching and
+    raising tabs were checked on X11 (kwin_x11) in a headless test session.
+
+ -- Jeroen Coekaerts <jeroen@404.eu>  Wed, 30 Dec 2026 21:08:19 +0100
+
 konsole-tray (0.1.4-1) unstable; urgency=medium
 
   * Ship an XDG autostart entry (/etc/xdg/autostart/konsole-tray.desktop)
