@@ -17,3 +17,22 @@ Description: Spotlight-style Konsole tab finder
  and running command (useful for SSH sessions). Works on Wayland
  via KWin D-Bus scripting.
 
+Package: konsole-tray
+Version: 0.1.5-1
+Architecture: all
+Maintainer: Jeroen Coekaerts <jeroen@404.eu>
+Installed-Size: 52
+Depends: python3-pyqt6, qdbus-qt6, python3:any
+Filename: pool/konsole-tray_0.1.5-1_all.deb
+Size: 10168
+MD5sum: 8b070a294097eaf1c301a30a1c3d262f
+SHA1: 25b60b5fd8ef50ea97746fe2edffd36ec21049ad
+SHA256: bd7353a2446b7f51afd86325022faec422f23036e6754688eb9630f3544cc233
+Section: kde
+Priority: optional
+Description: Spotlight-style Konsole tab finder
+ A system tray app with a spotlight-style search window for quickly
+ finding and switching between Konsole tabs. Searches by tab title
+ and running command (useful for SSH sessions). Works on Wayland
+ via KWin D-Bus scripting.
+
